@@ -327,7 +327,9 @@ test.describe("MOTEKRA Google Analytics 4 Browser Integration", () => {
   });
 
   test("9. Revoking consent stops further analytics", async ({ page }) => {
+    const gaRequests: string[] = [];
     await page.route(/googletagmanager\.com|google-analytics\.com/, (route) => {
+      gaRequests.push(route.request().url());
       return route.fulfill({ status: 200, contentType: "application/javascript", body: "" });
     });
 
@@ -341,6 +343,9 @@ test.describe("MOTEKRA Google Analytics 4 Browser Integration", () => {
 
     const initialConsent = await page.evaluate(() => localStorage.getItem("motekra_analytics_consent"));
     expect(initialConsent).toBe("granted");
+    await expect(page.locator("#ga4-script")).toHaveCount(1);
+    const requestsAfterOptIn = gaRequests.length;
+    expect(requestsAfterOptIn).toBeGreaterThan(0);
 
     // 2. Open preferences and revoke
     const prefButton = page.locator(".footer-cookie-btn");
@@ -349,20 +354,17 @@ test.describe("MOTEKRA Google Analytics 4 Browser Integration", () => {
 
     const revokeBtn = page.getByRole("button", { name: "Revoke / Disable Analytics" });
     await expect(revokeBtn).toBeVisible();
-    await revokeBtn.click();
+    // 3. Revocation reloads the page to clear the already-loaded GA runtime.
+    await Promise.all([
+      page.waitForNavigation({ waitUntil: "domcontentloaded" }),
+      revokeBtn.click(),
+    ]);
 
-    // 3. Wait for reload / state update
-    await page.waitForLoadState("domcontentloaded");
-    await page.waitForTimeout(500);
-
-    // 4. Verify ga-disable flag
-    const isGaDisabled = await page.evaluate(() => {
-      return (window as unknown as Record<string, boolean>)["ga-disable-G-D521RGZ87P"] === true;
-    });
-    expect(isGaDisabled).toBe(true);
-
+    // 4. Verify consent is stored and the GA runtime is no longer loaded.
     const storedConsent = await page.evaluate(() => localStorage.getItem("motekra_analytics_consent"));
     expect(storedConsent).toBe("denied");
+    await expect(page.locator("#ga4-script")).toHaveCount(0);
+    expect(gaRequests).toHaveLength(requestsAfterOptIn);
 
     // 5. Navigate to /about
     await page.locator("header nav").getByRole("link", { name: "About" }).click();
@@ -381,6 +383,7 @@ test.describe("MOTEKRA Google Analytics 4 Browser Integration", () => {
       });
     });
     expect(aboutPageViews).toHaveLength(0);
+    expect(gaRequests).toHaveLength(requestsAfterOptIn);
   });
 
   test("10. Mobile banner does not obstruct navigation", async ({ page }) => {
@@ -409,5 +412,58 @@ test.describe("MOTEKRA Google Analytics 4 Browser Integration", () => {
       expect(bannerBox.x).toBeGreaterThanOrEqual(0);
       expect(bannerBox.x + bannerBox.width).toBeLessThanOrEqual(390 + 2);
     }
+  });
+
+  test("11. Mobile navigation and successful inquiry track consented events once", async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.route(/googletagmanager\.com|google-analytics\.com/, (route) => {
+      return route.fulfill({ status: 200, contentType: "application/javascript", body: "" });
+    });
+    await page.route("**/api/contact", async (route) => {
+      if (route.request().method() === "GET") {
+        return route.fulfill({ json: { available: true } });
+      }
+      return route.fulfill({
+        status: 200,
+        json: { ok: true, message: "Inquiry accepted for delivery", reference: "mobile-test" },
+      });
+    });
+    await page.addInitScript(() => {
+      localStorage.setItem("motekra_analytics_consent", "granted");
+    });
+
+    await page.goto("/");
+
+    const pageViews = () => page.evaluate(() => (window.dataLayer || [])
+      .map((args) => Array.from(args as unknown[]))
+      .filter((args) => args[0] === "event" && args[1] === "page_view")
+      .map((args) => (args[2] as Record<string, string>)?.page_path));
+
+    await expect.poll(pageViews).toEqual(["/"]);
+
+    await page.getByRole("button", { name: "Open navigation menu" }).click();
+    await page.getByRole("navigation", { name: "Mobile navigation" })
+      .getByRole("link", { name: "Work" }).click();
+    await page.waitForURL("**/work");
+    await expect.poll(pageViews).toEqual(["/", "/work"]);
+
+    await page.getByRole("button", { name: "Open navigation menu" }).click();
+    await page.getByRole("navigation", { name: "Mobile navigation" })
+      .getByRole("link", { name: "Contact" }).click();
+    await page.waitForURL("**/contact");
+    await expect.poll(pageViews).toEqual(["/", "/work", "/contact"]);
+
+    await page.locator("#name").fill("Mobile Test");
+    await page.locator("#email").fill("mobile-test@example.com");
+    await page.locator("#projectType").selectOption("web-development");
+    await page.locator("#message").fill("Mobile conversion tracking regression test inquiry.");
+    await page.getByRole("button", { name: /Send Inquiry/i }).click();
+    await expect(page.locator(".inquiry-result")).toContainText("Inquiry accepted for delivery");
+
+    const leadEvents = await page.evaluate(() => (window.dataLayer || [])
+      .map((args) => Array.from(args as unknown[]))
+      .filter((args) => args[0] === "event" && args[1] === "generate_lead"));
+    expect(leadEvents).toHaveLength(1);
+    expect(JSON.stringify(leadEvents)).not.toContain("mobile-test@example.com");
   });
 });
